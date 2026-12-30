@@ -51,6 +51,7 @@ const FLATTEN_BEFORE_CLOSE = envB('FLATTEN_BEFORE_CLOSE', false);
 const CLOSE_AT_RACE_END = envB('CLOSE_AT_RACE_END', false);
 const MAINTENANCE = envB('MAINTENANCE', true);
 const MOM_THRESH = envF('MOM_THRESH', 0.0025);
+const MAX_SAME_USD_SIDE = Math.max(1, envI('MAX_SAME_USD_SIDE', 2));
 const CAPITAL_FLOOR_FRAC = envF('CAPITAL_FLOOR_FRAC', 0.5);
 const FETCH_TIMEOUT_MS = 12000;
 const KRAKEN_TIMEOUT_MS = 10000;
@@ -109,14 +110,14 @@ const NY_MIN = (h, m) => h * 60 + m;
 function defaultState() {
   return {
     seq: 100, pending: {}, dayKey: null, dayOpen: null, haltDay: null, lockDay: null,
-    startEquity: null, trail: {}, lastMaintenanceAt: 0, maintenance: null, lastClosedLogAt: 0,
+    startEquity: null, peaks: {}, lastMaintenanceAt: 0, maintenance: null, lastClosedLogAt: 0,
   };
 }
 async function loadState() {
   try {
     const raw = await fsPromises.readFile(STATE_PATH, 'utf8');
     const s = JSON.parse(raw);
-    return { ...defaultState(), ...s, pending: s.pending || {}, trail: s.trail || {} };
+    return { ...defaultState(), ...s, pending: s.pending || {}, peaks: s.peaks || {} };
   } catch { return defaultState(); }
 }
 async function saveState(state) {
@@ -267,10 +268,15 @@ function chooseTargets(signals, equity) {
     .sort((a, b) => Math.abs(b.m24) - Math.abs(a.m24));
   const chosen = [];
   const seen = new Set();
+  const usdCount = new Map();
   for (const s of ranked) {
     if (chosen.length >= MAX_POSITIONS) break;
     if (seen.has(s.symbol)) continue;
+    const base = String(s.symbol).split('.')[0].split('-')[0];
+    const usdDir = base === 'USD' ? s.direction : -s.direction;
+    if ((usdCount.get(usdDir) || 0) >= MAX_SAME_USD_SIDE) continue;
     seen.add(s.symbol);
+    usdCount.set(usdDir, (usdCount.get(usdDir) || 0) + 1);
     chosen.push({ symbol: s.symbol, direction: s.direction, m24: s.m24, m6: s.m6, price: s.price });
   }
   const n = chosen.length;
@@ -289,12 +295,12 @@ function chooseTargets(signals, equity) {
 // ---------- PART 3A: orders, reconciliation, exits ----------
 let ordersThisTick = 0;
 
-async function placeOrder(state, { symbol, side, notionalUsd, qtyText, reason }, equity, instruments) {
+async function placeOrder(state, { symbol, side, notionalUsd, qtyText, reason, closing = false }, equity, instruments) {
   state.seq = Math.max(100, Number(state.seq) || 0) + 1;
   const clientOrderId = `mf1.${COMMIT8}.${state.seq}`;
   const body = { client_order_id: clientOrderId, symbol, asset_class: 'fx', side, type: 'market', time_in_force: 'gtc' };
   if (side === 'buy') {
-    const cap = MAX_ORDER_FRAC * equity;
+    const cap = (closing ? 0.5 : MAX_ORDER_FRAC) * equity;
     const n = Math.min(Number(notionalUsd) || 0, cap);
     if (!(n > 0)) { log(`order skipped ${symbol} buy notional<=0`); return null; }
     body.notional = n.toFixed(2);
@@ -399,9 +405,9 @@ async function closePosition(state, pos, price, equity, instruments, reason) {
     const r = await placeOrder(state, { symbol: sym, side: 'sell', qtyText: q, reason }, equity, instruments);
     return !!r;
   }
-  const amt = Math.abs(currentUsd(pos, price));
+  const amt = Math.min(Math.abs(currentUsd(pos, price)), 0.5 * equity);
   if (!(amt > 0)) return false;
-  const r = await placeOrder(state, { symbol: sym, side: 'buy', notionalUsd: amt, reason }, equity, instruments);
+  const r = await placeOrder(state, { symbol: sym, side: 'buy', notionalUsd: amt, reason, closing: true }, equity, instruments);
   return !!r;
 }
 
@@ -460,8 +466,8 @@ async function rebalance(state, positions, targets, equity, instruments, entries
     if (delta > 0) {
       if (entriesBlocked && qty >= 0) continue; // closing a short is allowed; opening/adding long is not
       if (qty < 0) {
-        const amt = Math.min(Math.abs(cur), MAX_ORDER_FRAC * equity);
-        if (amt > 0) await placeOrder(state, { symbol: sym, side: 'buy', notionalUsd: amt, reason: 'close-short' }, equity, instruments);
+        const amt = Math.min(Math.abs(cur), 0.5 * equity);
+        if (amt > 0) await placeOrder(state, { symbol: sym, side: 'buy', notionalUsd: amt, reason: 'close-short', closing: true }, equity, instruments);
       } else {
         const amt = Math.min(need, MAX_ORDER_FRAC * equity);
         if (amt > 0) await placeOrder(state, { symbol: sym, side: 'buy', notionalUsd: amt, reason: qty > 0 ? 'add-long' : 'open-long' }, equity, instruments);
@@ -487,7 +493,16 @@ async function maintenance(state, equity, instruments, signalsBySym) {
   if (state.maintenanceOpen) {
     const sym = state.maintenanceSymbol;
     const inc = instruments.get(sym)?.qty_increment;
-    const q = inc ? floorToInc(Number(state.maintenanceQty) || 0, inc) : '0';
+    let held = 0;
+    try {
+      const items = (await apiJson('/v1/positions'))?.items || [];
+      const pos = items.find((p) => p && p.symbol === sym && (p.asset_class === undefined || p.asset_class === 'fx'));
+      held = Number(pos?.qty) || 0;
+    } catch (e) {
+      log(`maintenance positions fetch failed: ${e?.message || e}`);
+      return;
+    }
+    const q = inc ? floorToInc(held, inc) : '0';
     if (inc && parseFloat(q) > 0) {
       const r = await placeOrder(state, { symbol: sym, side: 'sell', qtyText: q, reason: 'maintenance-close' }, equity, instruments);
       if (r) {
@@ -590,27 +605,29 @@ async function tick(state) {
   }
   const capitalFloor = equity <= CAPITAL_FLOOR_FRAC * Number(state.startEquity || equity);
   const flatten = FLATTEN_BEFORE_CLOSE && ny.minutes >= 16 * 60 + 45;
-  const entriesBlocked = brake || state.haltDay === ny.dayKey || state.lockDay === ny.dayKey || capitalFloor ||
+  const haltDayActive = state.haltDay === ny.dayKey;
+  const entriesBlocked = brake || haltDayActive || state.lockDay === ny.dayKey || capitalFloor ||
     ny.minutes >= 16 * 60 + 30 || now >= RACE_END_MS - NO_ENTRY_MIN * 60000;
   if (capitalFloor) log(`capital floor hit equity=${fmt(equity, 2)} start=${fmt(state.startEquity, 2)} -> exits only`);
-  if (brake || flatten) targets = new Map();
+  const flatNow = brake || haltDayActive || flatten;
+  if (flatNow) targets = new Map();
 
   let closedSet = new Set();
   if (orderPause) {
     log(`rollover pause ${nyHHMM(ny.minutes)} NY: no orders this tick`);
   } else {
     closedSet = await runExits(state, positions, signalsBySym, targets, equity, instruments);
-    if (brake || flatten) {
+    if (flatNow) {
       for (const pos of positions) {
         if (closedSet.has(pos.symbol)) continue;
-        const r = await closePosition(state, pos, posPrice(pos, signalsBySym), equity, instruments, brake ? 'brake-flatten' : 'flatten-before-close');
+        const r = await closePosition(state, pos, posPrice(pos, signalsBySym), equity, instruments, brake ? 'brake-flatten' : (haltDayActive ? 'halt-flatten' : 'flatten-before-close'));
         if (r) closedSet.add(pos.symbol);
         await sleep(150);
       }
     } else {
       await rebalance(state, positions, targets, equity, instruments, entriesBlocked, closedSet, signalsBySym);
     }
-    if (ordersThisTick === 0 && !entriesBlocked && !brake && !flatten) {
+    if (ordersThisTick === 0 && !brake && !haltDayActive && !flatten) {
       await maintenance(state, equity, instruments, signalsBySym);
     }
   }
@@ -667,6 +684,7 @@ async function main() {
   process.on('SIGTERM', () => onSignal('SIGTERM'));
   process.on('SIGINT', () => onSignal('SIGINT'));
   process.on('unhandledRejection', (e) => log(`unhandledRejection: ${e?.stack || e}`));
+  process.on('uncaughtException', (e) => log(`uncaughtException: ${e?.stack || e}`));
 
   while (!stop) {
     if (Date.now() >= RACE_END_MS) {
